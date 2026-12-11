@@ -101,6 +101,9 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
   const [scanError, setScanError] = useState<string | null>(null);
 
   const [draft, setDraft] = useState<ScannedAttendanceDraft | null>(null);
+  const [ocrLowConfidence, setOcrLowConfidence] = useState(false);
+  const [usedLiteFallback, setUsedLiteFallback] = useState(false);
+  const [fallbackReason, setFallbackReason] = useState<'quota_exceeded' | 'overloaded' | null>(null);
   const [isSaving, setIsSaving] = useState(false);
   const [saveMessage, setSaveMessage] = useState<string | null>(null);
   const [dragActive, setDragActive] = useState(false);
@@ -176,6 +179,10 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
   ) => {
     setScanError(null);
     setSaveMessage(null);
+    setDraft(null);
+    setOcrLowConfidence(false);
+    setUsedLiteFallback(false);
+    setFallbackReason(null);
     setSourceType(origin);
     setIsScanning(true);
     setOcrProgress(null);
@@ -187,7 +194,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
 
       if (scanEngine === 'ocr') {
         setScanStatusText('جاري تشغيل محرك OCR المحلي...');
-        const rawText = await runLocalBrowserOcr(
+        const ocrResult = await runLocalBrowserOcr(
           compressedPreview,
           ocrLang,
           (pct, label) => {
@@ -195,7 +202,10 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
             setScanStatusText(label);
           }
         );
-        const localDraft = parseAttendanceTextLocally(rawText, origin);
+        const localDraft = parseAttendanceTextLocally(ocrResult, origin);
+        setOcrLowConfidence(
+          ocrResult.avgConfidence < 65 || localDraft.students.length < 5
+        );
         setDraft(localDraft);
         return;
       }
@@ -205,7 +215,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
 
       if (scanEngine === 'hybrid') {
         setScanStatusText('الخطوة 1: استخراج النص عبر OCR المحلي...');
-        extractedOcrText = await runLocalBrowserOcr(
+        const ocrResult = await runLocalBrowserOcr(
           compressedPreview,
           ocrLang,
           (pct, label) => {
@@ -213,6 +223,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
             setScanStatusText(label);
           }
         );
+        extractedOcrText = ocrResult.rawText;
         setOcrProgress(null);
         setScanStatusText('الخطوة 2: تدقيق الأسماء والتواقيع بالذكاء الاصطناعي...');
         requestBody = {
@@ -249,6 +260,8 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
           }))
         : [];
 
+      setUsedLiteFallback(payload.modelUsed === 'gemini-3.5-flash-lite');
+      setFallbackReason(payload.fallbackReason ?? null);
       setDraft({
         isValidAttendanceSheet: Boolean(payload.isValidAttendanceSheet),
         date: String(payload.date || getTodayIso()),
@@ -265,6 +278,107 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         err instanceof Error
           ? err.message
           : 'حدث خطأ أثناء قراءة ورقة الحضور. يرجى المحاولة مرة أخرى.'
+      );
+    } finally {
+      setIsScanning(false);
+      setOcrProgress(null);
+      setScanStatusText('');
+    }
+  };
+
+  const handleRescanWithAiVision = async () => {
+    if (!previewUrl || isScanning) return;
+    setScanEngine('ai');
+    setScanError(null);
+    setSaveMessage(null);
+    setIsScanning(true);
+    setOcrProgress(null);
+    setScanStatusText('جاري إعادة قراءة الورقة بالذكاء الاصطناعي (Vision)...');
+
+    try {
+      const cleanBase64 = previewUrl.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+      const response = await fetch('/api/attendance/scan', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          imageBase64: cleanBase64,
+          mimeType: 'image/jpeg',
+        }),
+      });
+      const payload = await response.json();
+      if (!response.ok) {
+        throw new Error(payload?.error || 'فشل تحليل الصورة بالذكاء الاصطناعي.');
+      }
+
+      const students: ScannedStudentRow[] = Array.isArray(payload.students)
+        ? payload.students.map((s: Record<string, unknown>, idx: number) => ({
+            tempId: `st_ai_${Date.now()}_${idx}`,
+            studentName: String(s.studentName ?? ''),
+            signed: Boolean(s.signed),
+            signatureNote: String(s.signatureNote ?? ''),
+            confidence: (s.confidence === 'high' ||
+            s.confidence === 'medium' ||
+            s.confidence === 'low'
+              ? s.confidence
+              : 'medium') as ConfidenceLevel,
+          }))
+        : [];
+
+      setOcrLowConfidence(false);
+      setUsedLiteFallback(payload.modelUsed === 'gemini-3.5-flash-lite');
+      setFallbackReason(payload.fallbackReason ?? null);
+      setDraft({
+        isValidAttendanceSheet: Boolean(payload.isValidAttendanceSheet),
+        date: String(payload.date || getTodayIso()),
+        subjectName: String(payload.subjectName || 'مادة غير محددة'),
+        instructorName: String(payload.instructorName || 'تدريسي غير محدد'),
+        department: String(payload.department || ''),
+        notes: String(payload.notes || ''),
+        sourceType,
+        students,
+        rawOcrText: draft?.rawOcrText,
+      });
+    } catch (err) {
+      setScanError(
+        err instanceof Error
+          ? err.message
+          : 'حدث خطأ أثناء إعادة التحليل بالذكاء الاصطناعي.'
+      );
+    } finally {
+      setIsScanning(false);
+      setScanStatusText('');
+    }
+  };
+
+  const handleRunLocalOcrOnPreview = async () => {
+    if (!previewUrl || isScanning) return;
+    setScanEngine('ocr');
+    setScanError(null);
+    setSaveMessage(null);
+    setIsScanning(true);
+    setOcrProgress(null);
+    setScanStatusText('جاري تشغيل محرك OCR المحلي...');
+    try {
+      const ocrResult = await runLocalBrowserOcr(
+        previewUrl,
+        ocrLang,
+        (pct, label) => {
+          setOcrProgress(pct);
+          setScanStatusText(label);
+        }
+      );
+      const localDraft = parseAttendanceTextLocally(ocrResult, sourceType);
+      setOcrLowConfidence(
+        ocrResult.avgConfidence < 65 || localDraft.students.length < 5
+      );
+      setUsedLiteFallback(false);
+      setFallbackReason(null);
+      setDraft(localDraft);
+    } catch (err) {
+      setScanError(
+        err instanceof Error
+          ? err.message
+          : 'تعذر تشغيل OCR المحلي على هذه الصورة.'
       );
     } finally {
       setIsScanning(false);
@@ -470,16 +584,37 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
       )}
 
       {scanError && (
-        <div className="bg-red-50 border border-red-200 text-red-900 rounded-xl px-4 py-3 flex items-center justify-between gap-3">
+        <div className="bg-red-50 border border-red-200 text-red-900 rounded-xl px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <span className="text-sm font-medium">{scanError}</span>
-          <button
-            type="button"
-            onClick={() => setScanError(null)}
-            className="text-red-700 hover:text-red-900 p-1"
-            aria-label="إغلاق الخطأ"
-          >
-            <X className="w-4 h-4" />
-          </button>
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {previewUrl && !isScanning && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => void handleRescanWithAiVision()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 transition-colors whitespace-nowrap"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  إعادة المحاولة
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handleRunLocalOcrOnPreview()}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 bg-white border border-red-200 rounded-lg hover:bg-red-100/50 transition-colors whitespace-nowrap"
+                >
+                  تشغيل OCR المحلي
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => setScanError(null)}
+              className="text-red-700 hover:text-red-900 p-1"
+              aria-label="إغلاق الخطأ"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
         </div>
       )}
 
@@ -538,7 +673,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  الذكاء الاصطناعي (Vision — الأدق للعربي)
+                  الذكاء الاصطناعي (Vision — الأدق للعربي وخط اليد)
                 </button>
                 <button
                   type="button"
@@ -549,7 +684,7 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  OCR المحلي (مجاني بدون API)
+                  OCR محلي بدون إنترنت (للمطبوع فقط)
                 </button>
                 <button
                   type="button"
@@ -566,34 +701,41 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
             </div>
 
             {(scanEngine === 'ocr' || scanEngine === 'hybrid') && (
-              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-200/80">
-                <div className="text-xs text-slate-600">
-                  لغة OCR (اختر «عربي فقط» لتفادي تداخل الحروف اللاتينية):
+              <div className="space-y-2 pt-2 border-t border-slate-200/80">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="text-xs text-slate-600">
+                    لغة OCR (اختر «عربي فقط» لتفادي تداخل الحروف اللاتينية):
+                  </div>
+                  <div className="inline-flex items-center gap-1 p-1 bg-white border border-slate-200 rounded-lg">
+                    <button
+                      type="button"
+                      onClick={() => setOcrLang('ara')}
+                      className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        ocrLang === 'ara'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      عربي فقط (موصى به)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setOcrLang('ara+eng')}
+                      className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                        ocrLang === 'ara+eng'
+                          ? 'bg-slate-900 text-white'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      عربي + إنجليزي
+                    </button>
+                  </div>
                 </div>
-                <div className="inline-flex items-center gap-1 p-1 bg-white border border-slate-200 rounded-lg">
-                  <button
-                    type="button"
-                    onClick={() => setOcrLang('ara')}
-                    className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                      ocrLang === 'ara'
-                        ? 'bg-slate-900 text-white'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    عربي فقط (موصى به)
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setOcrLang('ara+eng')}
-                    className={`px-2.5 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 ${
-                      ocrLang === 'ara+eng'
-                        ? 'bg-slate-900 text-white'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    عربي + إنجليزي
-                  </button>
-                </div>
+                {scanEngine === 'ocr' && (
+                  <p className="text-[11px] text-slate-500">
+                    ملاحظة: محرك OCR المحلي يعمل دون اتصال ومناسب للأسماء المطبوعة الواضحة؛ إذا كانت الورقة مكتوبة بخط اليد أو مائلة، يُنصح بمحرك «الذكاء الاصطناعي (Vision)».
+                  </p>
+                )}
               </div>
             )}
           </div>
@@ -838,6 +980,50 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
             {!draft.isValidAttendanceSheet && (
               <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-lg px-4 py-2.5 text-xs font-medium">
                 تنبيه: لم تبدُ الصورة كجدول حضور تقليدي بشكل كامل، يرجى مراجعة الحقول المستخرجة أدناه قبل الحفظ.
+              </div>
+            )}
+
+            {usedLiteFallback && previewUrl && (
+              <div className="bg-amber-50 border border-amber-200 text-amber-900 rounded-lg px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <span className="text-xs font-medium leading-relaxed">
+                  {fallbackReason === 'quota_exceeded'
+                    ? 'تنبيه: انتهت الحصة المجانية اليومية لنموذج الرؤية الأساسي (20 طلباً/يوم)، لذا تمت القراءة عبر المسح ثنائي المراحل بالنموذج الاحتياطي السريع. يمكنك مراجعة الأسماء أدناه أو اختيار مفتاح مدفوع في Settings > Secrets لرفع الحصة.'
+                    : 'تنبيه: كان خادم الذكاء الأساسي مزدحماً مؤقتاً فتمت القراءة عبر النموذج الاحتياطي السريع. إذا لاحظت أخطاء اضغط لإعادة القراءة.'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleRescanWithAiVision()}
+                  className="px-3.5 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap shrink-0"
+                >
+                  إعادة القراءة الآن
+                </button>
+              </div>
+            )}
+
+            {previewUrl && draft.rawOcrText !== undefined && scanEngine === 'ocr' && (
+              <div
+                className={`rounded-lg px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-3 border ${
+                  ocrLowConfidence
+                    ? 'bg-amber-50 border-amber-200'
+                    : 'bg-slate-50 border-slate-200'
+                }`}
+              >
+                <span
+                  className={`text-xs ${
+                    ocrLowConfidence ? 'text-amber-900 font-medium' : 'text-slate-700'
+                  }`}
+                >
+                  {ocrLowConfidence
+                    ? 'تنبيه: محرك OCR المحلي يواجه صعوبة في خط اليد أو الصور المائلة (Tesseract يدعم الخط المطبوع الواضح فقط). اضغط الزر لاستخراج جميع الأسماء بدقة عالية عبر الذكاء الاصطناعي المجاني.'
+                    : 'هل الأسماء مكتوبة بخط اليد أو لم يقرأها OCR المحلي بدقة؟ يمكنك تدقيق نفس الصورة بالذكاء الاصطناعي بنقرة واحدة.'}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void handleRescanWithAiVision()}
+                  className="px-3.5 py-2 text-xs font-semibold text-white bg-teal-700 rounded-lg hover:bg-teal-800 transition-colors whitespace-nowrap shrink-0"
+                >
+                  استخراج كل الأسماء بالذكاء (Vision)
+                </button>
               </div>
             )}
 

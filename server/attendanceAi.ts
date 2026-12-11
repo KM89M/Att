@@ -32,31 +32,202 @@ export function getAiClient(): GoogleGenAI {
   });
 }
 
+const hydrogenQuotaCooldownByKey = new Map<string, number>();
+
+function getApiKeyFingerprint(): string {
+  const key = process.env.GEMINI_API_KEY ?? '';
+  return `${key.length}:${key.slice(-6)}`;
+}
+
+function parseRetryDelayMs(rawMsg: string): number {
+  const secMatch = rawMsg.match(/"retryDelay"\s*:\s*"(\d+)s"/i);
+  if (secMatch) {
+    const ms = Number(secMatch[1]) * 1000;
+    if (Number.isFinite(ms) && ms > 0) return ms;
+  }
+  return 0;
+}
+
+function isDailyQuota429(rawMsg: string): boolean {
+  const lower = rawMsg.toLowerCase();
+  if (!lower.includes('429') && !lower.includes('resource_exhausted')) return false;
+  if (
+    lower.includes('perday') ||
+    lower.includes('per day') ||
+    lower.includes('free_tier_requests') ||
+    parseRetryDelayMs(rawMsg) > 60_000
+  ) {
+    return true;
+  }
+  return true;
+}
+
 export function isTransientOrOverloadedError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
+  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
   return (
     msg.includes('503') ||
+    msg.includes('502') ||
+    msg.includes('504') ||
     msg.includes('429') ||
-    msg.includes('UNAVAILABLE') ||
-    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.includes('unavailable') ||
+    msg.includes('resource_exhausted') ||
     msg.includes('high demand') ||
     msg.includes('overloaded') ||
-    msg.includes('timeout')
+    msg.includes('deadline_exceeded') ||
+    msg.includes('timeout') ||
+    msg.includes('econnreset') ||
+    msg.includes('etimedout') ||
+    msg.includes('fetch failed')
   );
 }
 
 export function formatReadableAiError(err: unknown): string {
   const raw = err instanceof Error ? err.message : String(err);
-  if (raw.includes('API_KEY_INVALID') || raw.includes('PERMISSION_DENIED')) {
+  const lower = raw.toLowerCase();
+  if (lower.includes('api_key_invalid') || lower.includes('permission_denied')) {
     return 'مفتاح Gemini API غير صالح أو لا يملك صلاحية الوصول. يرجى التحقق من Settings > Secrets.';
   }
-  if (raw.includes('503') || raw.includes('UNAVAILABLE') || raw.includes('high demand')) {
-    return 'خادم الذكاء الاصطناعي يواجه ضغطاً مؤقتاً حالياً. تم تجربه النموذج الاحتياطي أيضاً — يرجى المحاولة مجدداً بعد لحظات.';
+  if (
+    lower.includes('503') ||
+    lower.includes('502') ||
+    lower.includes('504') ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('timeout')
+  ) {
+    return 'خادم الذكاء الاصطناعي يواجه ضغطاً مؤقتاً حالياً. تمت تجربة النموذج الاحتياطي أيضاً — يمكنك إعادة المحاولة بعد لحظات أو استخدام OCR المحلي مؤقتاً.';
   }
-  if (raw.includes('429') || raw.includes('RESOURCE_EXHAUSTED')) {
+  if (lower.includes('429') || lower.includes('resource_exhausted')) {
     return 'تم تجاوز الحد المجاني المؤقت لطلبات الذكاء الاصطناعي. يمكنك الانتظار قليلاً أو استخدام محرك OCR المحلي.';
   }
   return raw;
+}
+
+export function createAiHttpError(err: unknown): Error & { statusCode?: number } {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  const formatted = formatReadableAiError(err);
+  let statusCode = 500;
+  if (lower.includes('api_key_invalid') || lower.includes('permission_denied')) {
+    statusCode = 401;
+  } else if (lower.includes('429') || lower.includes('resource_exhausted')) {
+    statusCode = 429;
+  } else if (
+    lower.includes('503') ||
+    lower.includes('502') ||
+    lower.includes('504') ||
+    lower.includes('unavailable') ||
+    lower.includes('high demand') ||
+    lower.includes('overloaded') ||
+    lower.includes('deadline_exceeded') ||
+    lower.includes('timeout')
+  ) {
+    statusCode = 503;
+  }
+  return Object.assign(new Error(formatted), { statusCode });
+}
+
+function safeParseJsonObject(rawText: string): Record<string, unknown> {
+  let cleaned = rawText.trim();
+  const fenced = cleaned.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+  if (fenced && fenced[1]) {
+    cleaned = fenced[1].trim();
+  }
+  return JSON.parse(cleaned || '{}') as Record<string, unknown>;
+}
+
+async function callLiteWithBackoff(
+  ai: GoogleGenAI,
+  params: {
+    contents: unknown;
+    config: Record<string, unknown>;
+  }
+) {
+  const retryDelaysMs = [1000, 2200, 4200];
+  let lastErr: unknown;
+
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt++) {
+    try {
+      return await ai.models.generateContent({
+        model: 'gemini-3.5-flash-lite',
+        contents: params.contents as never,
+        config: params.config as never,
+      });
+    } catch (err) {
+      lastErr = err;
+      const rawMsg = err instanceof Error ? err.message : String(err);
+      const isDailyCap =
+        (rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED')) &&
+        parseRetryDelayMs(rawMsg) > 60_000;
+
+      if (isDailyCap || !isTransientOrOverloadedError(err) || attempt === retryDelaysMs.length) {
+        throw createAiHttpError(err);
+      }
+
+      const jitter = Math.floor(Math.random() * 350);
+      const waitMs = retryDelaysMs[attempt] + jitter;
+      console.warn(
+        `gemini-3.5-flash-lite transient error (attempt ${attempt + 1}/${retryDelaysMs.length + 1}), retrying in ${waitMs}ms...`
+      );
+      await new Promise((r) => setTimeout(r, waitMs));
+    }
+  }
+
+  throw createAiHttpError(lastErr);
+}
+
+async function tryPrimaryHydrogen(
+  ai: GoogleGenAI,
+  params: {
+    contents: unknown;
+    config: Record<string, unknown>;
+  }
+): Promise<{
+  response: Awaited<ReturnType<typeof ai.models.generateContent>> | null;
+  fallbackReason: 'quota_exceeded' | 'overloaded' | null;
+}> {
+  const keySig = getApiKeyFingerprint();
+  const cooldownUntil = hydrogenQuotaCooldownByKey.get(keySig) ?? 0;
+  if (Date.now() < cooldownUntil) {
+    return { response: null, fallbackReason: 'quota_exceeded' };
+  }
+
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const response = await ai.models.generateContent({
+        model: 'gemini-4-hydrogen',
+        contents: params.contents as never,
+        config: params.config as never,
+      });
+      return { response, fallbackReason: null };
+    } catch (primaryErr) {
+      const rawMsg = primaryErr instanceof Error ? primaryErr.message : String(primaryErr);
+      const isQuota429 = rawMsg.includes('429') || rawMsg.includes('RESOURCE_EXHAUSTED');
+      if (isQuota429) {
+        if (isDailyQuota429(rawMsg)) {
+          const delayMs = parseRetryDelayMs(rawMsg);
+          const cacheMs = delayMs > 0 ? Math.min(delayMs, 15 * 60 * 1000) : 10 * 60 * 1000;
+          hydrogenQuotaCooldownByKey.set(keySig, Date.now() + cacheMs);
+        }
+        console.warn('gemini-4-hydrogen quota exhausted (429), switching to gemini-3.5-flash-lite...');
+        return { response: null, fallbackReason: 'quota_exceeded' };
+      }
+      if (!isTransientOrOverloadedError(primaryErr)) {
+        throw createAiHttpError(primaryErr);
+      }
+      if (attempt === 1) {
+        console.warn('gemini-4-hydrogen transient 503, retrying once...');
+        await new Promise((r) => setTimeout(r, 850));
+      } else {
+        console.warn('gemini-4-hydrogen still overloaded, falling back to gemini-3.5-flash-lite...');
+        return { response: null, fallbackReason: 'overloaded' };
+      }
+    }
+  }
+
+  return { response: null, fallbackReason: 'overloaded' };
 }
 
 export async function generateWithFallback(
@@ -66,11 +237,15 @@ export async function generateWithFallback(
     systemInstruction: string;
     responseMimeType?: string;
     responseSchema?: unknown;
+    thinkingLevel?: ThinkingLevel;
   }
 ) {
-  const buildConfig = (useHydrogen: boolean) => {
+  const buildConfig = () => {
     const cfg: Record<string, unknown> = {
       systemInstruction: params.systemInstruction,
+      thinkingConfig: {
+        thinkingLevel: params.thinkingLevel ?? ThinkingLevel.LOW,
+      },
     };
     if (params.responseMimeType) {
       cfg.responseMimeType = params.responseMimeType;
@@ -78,50 +253,33 @@ export async function generateWithFallback(
     if (params.responseSchema) {
       cfg.responseSchema = params.responseSchema;
     }
-    if (useHydrogen) {
-      cfg.thinkingConfig = { thinkingLevel: ThinkingLevel.LOW };
-    }
     return cfg;
   };
 
-  // Primary free-tier model: gemini-4-hydrogen (fast LOW thinking)
-  try {
-    return await ai.models.generateContent({
-      model: 'gemini-4-hydrogen',
-      contents: params.contents as never,
-      config: buildConfig(true) as never,
-    });
-  } catch (primaryErr) {
-    if (!isTransientOrOverloadedError(primaryErr)) {
-      throw new Error(formatReadableAiError(primaryErr));
-    }
-    console.warn('gemini-4-hydrogen unavailable, falling back to gemini-3.5-flash-lite...');
+  const primary = await tryPrimaryHydrogen(ai, {
+    contents: params.contents,
+    config: buildConfig(),
+  });
+  if (primary.response) {
+    return {
+      response: primary.response,
+      modelUsed: 'gemini-4-hydrogen' as const,
+      fallbackReason: null,
+    };
   }
 
-  // Fallback free-tier model: gemini-3.5-flash-lite
-  await new Promise((r) => setTimeout(r, 400));
-  try {
-    return await ai.models.generateContent({
-      model: 'gemini-3.5-flash-lite',
-      contents: params.contents as never,
-      config: buildConfig(false) as never,
-    });
-  } catch (fallbackErr) {
-    if (isTransientOrOverloadedError(fallbackErr)) {
-      await new Promise((r) => setTimeout(r, 1000));
-      try {
-        return await ai.models.generateContent({
-          model: 'gemini-3.5-flash-lite',
-          contents: params.contents as never,
-          config: buildConfig(false) as never,
-        });
-      } catch (retryErr) {
-        throw new Error(formatReadableAiError(retryErr));
-      }
-    }
-    throw new Error(formatReadableAiError(fallbackErr));
-  }
+  await new Promise((r) => setTimeout(r, 200));
+  const liteResponse = await callLiteWithBackoff(ai, {
+    contents: params.contents,
+    config: buildConfig(),
+  });
+  return {
+    response: liteResponse,
+    modelUsed: 'gemini-3.5-flash-lite' as const,
+    fallbackReason: primary.fallbackReason,
+  };
 }
+
 
 const ATTENDANCE_RESPONSE_SCHEMA = {
   type: Type.OBJECT,
@@ -152,29 +310,35 @@ const ATTENDANCE_RESPONSE_SCHEMA = {
     },
     students: {
       type: Type.ARRAY,
-      description: 'List of extracted student rows in order.',
+      description:
+        'ONLY non-empty rows that actually contain a written/printed student name. Ignore blank numbered rows.',
       items: {
         type: Type.OBJECT,
         properties: {
+          rowNumber: {
+            type: Type.INTEGER,
+            description: 'Row index shown in the sheet (e.g., 1..12).',
+          },
           studentName: {
             type: Type.STRING,
-            description: 'Full name of the student.',
+            description: 'Exact full name of the student read directly from the image.',
+          },
+          signatureNote: {
+            type: Type.STRING,
+            description:
+              'Visual observation of the signature cell BEFORE deciding signed: e.g. "توقيع خطي أزرق واضح", "علامة صح", "خانة فارغة تماماً", "مكتوب غائب".',
           },
           signed: {
             type: Type.BOOLEAN,
             description:
-              'True if the student signed or is marked present, false if blank or marked absent.',
-          },
-          signatureNote: {
-            type: Type.STRING,
-            description: 'Short Arabic description of the signature mark or blank field.',
+              'True ONLY if the signature/attendance cell shows an actual signature, checkmark, or حاضر. False if blank, dash, or absent.',
           },
           confidence: {
             type: Type.STRING,
             description: 'Confidence level: high, medium, or low.',
           },
         },
-        required: ['studentName', 'signed', 'signatureNote', 'confidence'],
+        required: ['rowNumber', 'studentName', 'signatureNote', 'signed', 'confidence'],
       },
     },
   },
@@ -244,18 +408,13 @@ ${String(ocrText).slice(0, 15000)}
 2. اسم المادة (subjectName): اسم المادة الدراسية أو المقرر كما ورد في الورقة. إذا لم يذكر اكتب "مادة غير محددة".
 3. اسم التدريسي (instructorName): اسم الأستاذ / التدريسي / المحاضر كما ورد في الورقة. إذا لم يذكر اكتب "تدريسي غير محدد".
 4. القسم أو المرحلة (department): اسم القسم أو الصف أو الشعبة إن وجد، وإلا نص فارغ "".
-5. قائمة الطلبة (students): اقرأ كل صف/سطر في جدول الحضور بترتيبه:
-   - studentName: اسم الطالب الكامل باللغة العربية (أو الإنجليزية كما هو مكتوب في الورقة) بدقة دون أي رموز مشوهة.
-   - signed: true إذا وجد توقيع خطي، أو علامة صح (✓)، أو كلمة "حاضر" في خانة التوقيع/الحضور؛ و false إذا كانت الخانة فارغة تماماً، أو فيها شرطة (-)، أو كلمة "غائب" / "غ" / علامة X.
-   - signatureNote: وصف مختصر باللغة العربية لحالة التوقيع (مثلاً: "توقيع واضح"، "خانة فارغة"، "علامة صح"، "توقيع غير واضح").
-   - confidence: "high" أو "medium" أو "low" حسب وضوح الخط والتوقيع.
-6. ملاحظات عامة (notes): أي تفاصيل إضافية مهمة من الورقة (رقم القاعة، الوقت، ملاحظات).${
-      hasOcrText
-        ? `\n\nنص OCR المساعد (للاستئناس فقط، اعتمد على الصورة الأصلية عند التعارض):\n${String(
-            ocrText
-          ).slice(0, 4000)}`
-        : ''
-    }`;
+5. قائمة الطلبة (students): قواعد صارمة ودقيقة جداً:
+   - استخرج **فقط** الصفوف التي تحتوي على اسم طالب مكتوب أو مطبوع فعلاً. **تجاهل تماماً الصفوف المرقمة الفارغة**! (مثلاً إذا كان الجدول مطبوعاً فيه أرقام من 1 إلى 18 ولكن يوجد 12 اسماً فقط والصفوف 13–18 فارغة، استخرج الـ 12 اسماً فقط ولا تخترع أي أسماء للصفوف الفارغة!).
+   - لا تدرج عناوين الجدول (مثل "اسم الطالب"، "التوقيع"، "ملاحظات"، "توقيع التدريسي") ضمن الطلبة.
+   - اقرأ **studentName** حرفاً بحرف من الصورة دون تبديل الأسماء أو تأليف أسماء من خيالك. إذا كان خط اسم معين غير واضح، اكتب أقرب قراءة ظاهرة وضع confidence = "low".
+   - انظر أولاً إلى خانة التوقيع/الحضور الخاصة بذلك الصف تحديداً واكتب **signatureNote** بدقة (مثلاً: "توقيع خطي واضح"، "علامة صح"، "خانة فارغة تماماً"، "شرطة فقط"، "مكتوب غائب").
+   - ثم حدد **signed**: تكون true فقط إذا كان هناك توقيع حقيقي أو علامة صح (✓) أو كلمة "حاضر" في خانة ذلك الطالب بالذات؛ وتكون false إذا كانت الخانة فارغة، أو فيها خط الجدول فقط، أو شرطة (-)، أو كلمة "غائب" / "غ" / X.
+6. ملاحظات عامة (notes): أي تفاصيل إضافية مهمة من الورقة (رقم القاعة، الوقت، ملاحظات).`;
 
     contents = {
       parts: [
@@ -272,16 +431,109 @@ ${String(ocrText).slice(0, 15000)}
     };
   }
 
-  const response = await generateWithFallback(ai, {
-    contents,
-    systemInstruction:
-      'You are an expert OCR and document-understanding assistant for academic attendance sheets in Arabic and English. Return only valid JSON matching the requested schema. Read Arabic names accurately from the image and never output garbled Latin characters for Arabic text.',
-    responseMimeType: 'application/json',
-    responseSchema: ATTENDANCE_RESPONSE_SCHEMA,
-  });
+  const systemInstruction =
+    'You are an ultra-accurate document-understanding assistant for Arabic/English academic attendance sheets. Return only valid JSON matching the schema. CRITICAL RULES: (1) NEVER invent or hallucinate names for blank rows—if a 18-row sheet only has 12 filled names, output ONLY those 12 rows. (2) Inspect each student signature cell independently—do not mark blank cells as signed. (3) Read Arabic letters carefully without inventing unrelated names.';
+
+  let response: Awaited<ReturnType<typeof ai.models.generateContent>>;
+  let modelUsed: 'gemini-4-hydrogen' | 'gemini-3.5-flash-lite' = 'gemini-4-hydrogen';
+  let fallbackReason: 'quota_exceeded' | 'overloaded' | null = null;
+
+  if (!hasImage) {
+    const res = await generateWithFallback(ai, {
+      contents,
+      systemInstruction,
+      responseMimeType: 'application/json',
+      responseSchema: ATTENDANCE_RESPONSE_SCHEMA,
+      thinkingLevel: ThinkingLevel.MEDIUM,
+    });
+    response = res.response;
+    modelUsed = res.modelUsed;
+    fallbackReason = res.fallbackReason;
+  } else {
+    const primary = await tryPrimaryHydrogen(ai, {
+      contents,
+      config: {
+        systemInstruction,
+        responseMimeType: 'application/json',
+        responseSchema: ATTENDANCE_RESPONSE_SCHEMA,
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+      },
+    });
+
+    if (primary.response) {
+      response = primary.response;
+      modelUsed = 'gemini-4-hydrogen';
+      fallbackReason = null;
+    } else {
+      modelUsed = 'gemini-3.5-flash-lite';
+      fallbackReason = primary.fallbackReason;
+
+      const normalizedMime =
+        typeof mimeType === 'string' && ALLOWED_MIME_TYPES.has(mimeType.toLowerCase())
+          ? mimeType.toLowerCase() === 'image/jpg'
+            ? 'image/jpeg'
+            : mimeType.toLowerCase()
+          : 'image/jpeg';
+      const cleanBase64 = String(imageBase64).replace(
+        /^data:image\/[a-zA-Z0-9+.-]+;base64,/,
+        ''
+      );
+
+      // Two-Pass Vision on lite with exponential backoff so transient 503s recover cleanly without redundant calls
+      await new Promise((r) => setTimeout(r, 200));
+      const pass1 = await callLiteWithBackoff(ai, {
+        contents: {
+          parts: [
+            { inlineData: { mimeType: normalizedMime, data: cleanBase64 } },
+            {
+              text: `انظر بدقة متناهية إلى صورة ورقة الحضور هذه واكتب قراءة حرفية لما هو ظاهر فقط دون أي تخمين:
+- التاريخ كما هو مكتوب في الأعلى
+- اسم المادة واسم التدريسي والقسم
+- قائمة كل صف يحتوي على اسم طالب مكتوب أو مطبوع فعلاً (تجاهل الصفوف الفارغة تماماً حتى لو كانت مرقمة!). اكتب لكل صف:
+  [رقم الصف] | [الاسم الحرفي الظاهر] | [هل يوجد توقيع/صح أم خانة فارغة/غائب؟]`,
+            },
+          ],
+        },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+        },
+      });
+
+      const literalTranscription = (pass1.text ?? '').trim();
+      if (literalTranscription.length > 20) {
+        response = await callLiteWithBackoff(ai, {
+          contents: {
+            parts: [
+              { inlineData: { mimeType: normalizedMime, data: cleanBase64 } },
+              {
+                text: `حول القراءة الحرفية التالية لورقة الحضور إلى JSON مطابق للمخطط المطلوب مع التحقق من الصورة. تاريخ اليوم الافتراضي إن لم يُذكر هو ${today}. لا تضف أي أسماء غير موجودة في القراءة الحرفية والصورة:\n\n${literalTranscription}`,
+              },
+            ],
+          },
+          config: {
+            systemInstruction:
+              'Convert the literal attendance sheet reading into exact JSON matching the schema. Never invent rows or names beyond what appears in the image and transcription.',
+            responseMimeType: 'application/json',
+            responseSchema: ATTENDANCE_RESPONSE_SCHEMA,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          },
+        });
+      } else {
+        response = await callLiteWithBackoff(ai, {
+          contents,
+          config: {
+            systemInstruction,
+            responseMimeType: 'application/json',
+            responseSchema: ATTENDANCE_RESPONSE_SCHEMA,
+            thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+          },
+        });
+      }
+    }
+  }
 
   const rawText = (response.text ?? '{}').trim();
-  const parsed = JSON.parse(rawText);
+  const parsed = safeParseJsonObject(rawText);
 
   const normalizedDate =
     typeof parsed.date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(parsed.date.trim())
@@ -300,7 +552,13 @@ ${String(ocrText).slice(0, 15000)}
               ? s.confidence
               : 'medium',
         }))
-        .filter((s: { studentName: string }) => s.studentName.length > 0)
+        .filter(
+          (s: { studentName: string }) =>
+            s.studentName.length >= 2 &&
+            !/^(?:اسم\s*الطالب|التوقيع|ملاحظات|فارغ|لا\s*يوجد|—|-+)$/i.test(
+              s.studentName
+            )
+        )
     : [];
 
   return {
@@ -314,6 +572,8 @@ ${String(ocrText).slice(0, 15000)}
     department: String(parsed.department ?? '').trim().slice(0, 160),
     notes: String(parsed.notes ?? '').trim().slice(0, 1000),
     students,
+    modelUsed,
+    fallbackReason,
   };
 }
 
@@ -502,7 +762,7 @@ export async function processAttendanceAssistant(body: unknown) {
     },
   ];
 
-  const response = await generateWithFallback(ai, {
+  const { response } = await generateWithFallback(ai, {
     contents,
     systemInstruction,
   });

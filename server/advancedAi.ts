@@ -3,7 +3,7 @@ import JSZip from 'jszip';
 import * as XLSX from 'xlsx';
 import {
   buildAttendanceSnapshot,
-  formatReadableAiError,
+  createAiHttpError,
   generateWithFallback,
   getAiClient,
   getTodayIsoDate,
@@ -391,7 +391,7 @@ export async function processDocumentAnalysis(body: unknown) {
       },
     ];
 
-    const response = await generateWithFallback(ai, {
+    const { response } = await generateWithFallback(ai, {
       contents,
       systemInstruction:
         'أنت محلل مستندات أكاديمية وإدارية دقيق باللغة العربية. أجب عن السؤال بالاعتماد حصراً على محتوى الملف المرفق. إذا لم تتوفر المعلومة داخل الملف، اذكر ذلك بوضوح ولا تخترع أي بيانات.',
@@ -418,7 +418,7 @@ export async function processDocumentAnalysis(body: unknown) {
 5. extractedRows: إذا كان الملف يحتوي على بيانات طلبة/حضور، استخرج كل طالب (studentName، status بالعربية مثل حاضر/غائب، signed كقيمة منطقية، note ملاحظة مختصرة). وإذا كان الملف غير متعلق بالحضور (مثل محاضرة أو تقرير)، اترك القائمة فارغة [] أو أدرج أهم البنود الجدولية إن وجدت.
 6. extractedTextPreview: مقتطف نصي واضح ومنظم لأبرز محتوى الملف (حتى 2000 حرف) للاستخدام في البحث الدلالي لاحقاً.`;
 
-  const response = await generateWithFallback(ai, {
+  const { response } = await generateWithFallback(ai, {
     contents: {
       parts: [...docParts, { text: promptText }],
     },
@@ -579,7 +579,7 @@ export async function processSemanticSearch(body: unknown) {
 
     return { matches: ranked };
   } catch (err) {
-    throw new Error(formatReadableAiError(err));
+    throw createAiHttpError(err);
   }
 }
 
