@@ -53,6 +53,7 @@ export default function App() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
+  const [unauthorizedHost, setUnauthorizedHost] = useState<string | null>(null);
   const [signingIn, setSigningIn] = useState(false);
 
   const [activeSection, setActiveSection] = useState<ActiveSection>('scan');
@@ -95,15 +96,40 @@ export default function App() {
 
   const handleSignIn = async () => {
     setAuthError(null);
+    setUnauthorizedHost(null);
     setSigningIn(true);
     try {
       await signInWithPopup(auth, googleProvider);
     } catch (err) {
-      setAuthError(
-        err instanceof Error
-          ? err.message
-          : 'تعذر إتمام تسجيل الدخول بحساب Google.'
-      );
+      const code =
+        err && typeof err === 'object' && 'code' in err
+          ? String((err as { code?: string }).code ?? '')
+          : '';
+      const rawMsg = err instanceof Error ? err.message : '';
+      if (
+        code === 'auth/unauthorized-domain' ||
+        rawMsg.includes('auth/unauthorized-domain')
+      ) {
+        const host = typeof window !== 'undefined' ? window.location.hostname : '';
+        setUnauthorizedHost(host || null);
+        setAuthError(
+          `النطاق (${host}) غير مصرّح له بتسجيل الدخول عبر Firebase حالياً. لإصلاح ذلك، أضِف هذا النطاق في لوحة تحكم Firebase ضمن Authentication > Settings > Authorized domains ثم أعد المحاولة.`
+        );
+      } else if (
+        code === 'auth/popup-blocked' ||
+        rawMsg.includes('auth/popup-blocked')
+      ) {
+        setAuthError(
+          'قام المتصفح بحظر نافذة تسجيل الدخول المنبثقة. يرجى السماح بالنوافذ المنبثقة لهذا الموقع ثم المحاولة مجدداً.'
+        );
+      } else if (
+        code === 'auth/popup-closed-by-user' ||
+        rawMsg.includes('auth/popup-closed-by-user')
+      ) {
+        setAuthError('تم إغلاق نافذة تسجيل الدخول قبل إكمال العملية.');
+      } else {
+        setAuthError(rawMsg || 'تعذر إتمام تسجيل الدخول بحساب Google.');
+      }
     } finally {
       setSigningIn(false);
     }
@@ -388,12 +414,36 @@ export default function App() {
 
           <main className="flex-1 p-4 sm:p-6 lg:p-8 max-w-6xl w-full mx-auto">
             {authError && (
-              <div className="mb-5 bg-red-50 border border-red-200 text-red-900 rounded-xl px-4 py-3 text-xs font-medium flex items-center justify-between">
-                <span>{authError}</span>
+              <div className="mb-5 bg-red-50 border border-red-200 text-red-900 rounded-xl px-4 py-3 text-xs font-medium flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="space-y-1.5 leading-relaxed">
+                  <div>{authError}</div>
+                  {unauthorizedHost && (
+                    <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                      <code
+                        dir="ltr"
+                        className="px-2 py-0.5 bg-white border border-red-200 rounded text-[11px] font-mono text-red-950 select-all"
+                      >
+                        {unauthorizedHost}
+                      </code>
+                      <a
+                        href="https://console.firebase.google.com/project/gen-lang-client-0475713025/authentication/settings"
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center px-2.5 py-1 bg-red-900 text-white rounded-md text-[11px] font-semibold hover:bg-red-800 transition-colors"
+                      >
+                        فتح إعدادات Authorized domains في Firebase
+                      </a>
+                    </div>
+                  )}
+                </div>
                 <button
                   type="button"
-                  onClick={() => setAuthError(null)}
-                  className="p-1"
+                  onClick={() => {
+                    setAuthError(null);
+                    setUnauthorizedHost(null);
+                  }}
+                  className="p-1 self-start sm:self-center shrink-0"
+                  aria-label="إغلاق التنبيه"
                 >
                   <X className="w-4 h-4" />
                 </button>

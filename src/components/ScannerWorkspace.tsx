@@ -241,9 +241,20 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         body: JSON.stringify(requestBody),
       });
 
-      const payload = await response.json();
+      const responseText = await response.text();
+      let payload: Record<string, unknown> = {};
+      try {
+        payload = JSON.parse(responseText);
+      } catch {
+        throw new Error(
+          response.status === 413
+            ? 'حجم الصورة كبير جداً. يرجى اختيار صورة أصغر أو ضغطها.'
+            : 'تعذر الاتصال بخادم الذكاء الاصطناعي (رد غير صالح من الخادم). يرجى المحاولة مرة أخرى أو استخدام OCR المحلي.'
+        );
+      }
+
       if (!response.ok) {
-        throw new Error(payload?.error || 'فشل تحليل الصورة عبر الخادم.');
+        throw new Error(String(payload?.error || 'فشل تحليل الصورة عبر الخادم.'));
       }
 
       const students: ScannedStudentRow[] = Array.isArray(payload.students)
@@ -261,7 +272,12 @@ export const ScannerWorkspace: React.FC<ScannerWorkspaceProps> = ({
         : [];
 
       setUsedLiteFallback(payload.modelUsed === 'gemini-3.5-flash-lite');
-      setFallbackReason(payload.fallbackReason ?? null);
+      setFallbackReason(
+        (payload.fallbackReason === 'quota_exceeded' ||
+        payload.fallbackReason === 'overloaded'
+          ? payload.fallbackReason
+          : null) as 'quota_exceeded' | 'overloaded' | null
+      );
       setDraft({
         isValidAttendanceSheet: Boolean(payload.isValidAttendanceSheet),
         date: String(payload.date || getTodayIso()),
