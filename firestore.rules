@@ -1,0 +1,165 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidDateString(d) {
+      return d is string && d.size() == 10 && d.matches('^\\d{4}-\\d{2}-\\d{2}$');
+    }
+
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'displayName', 'email', 'createdAt', 'updatedAt'])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttendanceSession(data) {
+      return data.keys().hasAll([
+          'ownerId', 'date', 'subjectName', 'instructorName', 'department',
+          'notes', 'totalStudents', 'presentCount', 'absentCount',
+          'sourceType', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'date', 'subjectName', 'instructorName', 'department',
+          'notes', 'totalStudents', 'presentCount', 'absentCount',
+          'sourceType', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidDateString(data.date)
+        && data.subjectName is string && data.subjectName.size() >= 1 && data.subjectName.size() <= 160
+        && data.instructorName is string && data.instructorName.size() >= 1 && data.instructorName.size() <= 160
+        && data.department is string && data.department.size() <= 160
+        && data.notes is string && data.notes.size() <= 1000
+        && data.totalStudents is int && data.totalStudents >= 0 && data.totalStudents <= 500
+        && data.presentCount is int && data.presentCount >= 0 && data.presentCount <= data.totalStudents
+        && data.absentCount is int && data.absentCount >= 0 && data.absentCount <= data.totalStudents
+        && data.presentCount + data.absentCount == data.totalStudents
+        && data.sourceType in ['camera', 'upload', 'sample', 'manual']
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAttendanceRecord(data) {
+      return data.keys().hasAll([
+          'ownerId', 'sessionId', 'date', 'subjectName', 'instructorName',
+          'studentName', 'signed', 'signatureNote', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'sessionId', 'date', 'subjectName', 'instructorName',
+          'studentName', 'signed', 'signatureNote', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.sessionId)
+        && isValidDateString(data.date)
+        && data.subjectName is string && data.subjectName.size() >= 1 && data.subjectName.size() <= 160
+        && data.instructorName is string && data.instructorName.size() >= 1 && data.instructorName.size() <= 160
+        && data.studentName is string && data.studentName.size() >= 1 && data.studentName.size() <= 160
+        && data.signed is bool
+        && data.signatureNote is string && data.signatureNote.size() <= 300
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isValidId(userId) && isOwner(userId);
+      allow list: if false;
+      allow create: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(userId)
+        && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'email', 'updatedAt']);
+      allow delete: if isVerified() && isValidId(userId) && isOwner(userId);
+    }
+
+    match /attendance_sessions/{sessionId} {
+      allow get: if isSignedIn() && isValidId(sessionId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(sessionId)
+        && isValidAttendanceSession(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified()
+        && isValidId(sessionId)
+        && existing().ownerId == request.auth.uid
+        && isValidAttendanceSession(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().sourceType == existing().sourceType
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['date', 'subjectName', 'instructorName', 'department', 'notes', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['totalStudents', 'presentCount', 'absentCount', 'updatedAt'])
+        );
+      allow delete: if isVerified() && isValidId(sessionId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /attendance_records/{recordId} {
+      allow get: if isSignedIn() && isValidId(recordId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && resource.data.ownerId == request.auth.uid;
+      allow create: if isVerified()
+        && isValidId(recordId)
+        && isValidAttendanceRecord(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time
+        && existsAfter(/databases/$(database)/documents/attendance_sessions/$(incoming().sessionId))
+        && getAfter(/databases/$(database)/documents/attendance_sessions/$(incoming().sessionId)).data.ownerId == request.auth.uid;
+      allow update: if isVerified()
+        && isValidId(recordId)
+        && existing().ownerId == request.auth.uid
+        && isValidAttendanceRecord(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().sessionId == existing().sessionId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly(['signed', 'signatureNote', 'studentName', 'updatedAt']) ||
+          incoming().diff(existing()).affectedKeys().hasOnly(['date', 'subjectName', 'instructorName', 'updatedAt'])
+        );
+      allow delete: if isVerified() && isValidId(recordId) && existing().ownerId == request.auth.uid;
+    }
+  }
+}

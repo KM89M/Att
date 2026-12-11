@@ -1,0 +1,6 @@
+{
+  "name": "رصد — تسجيل الحضور الذكي",
+  "description": "نظام ذكي لتسجيل حضور الطلبة عبر التقاط صورة ورقة الحضور وتحليلها بالذكاء الاصطناعي وحفظ السجلات وإصدار تقارير يومية وأسبوعية وشهرية.",
+  "requestFramePermissions": ["camera", "microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
