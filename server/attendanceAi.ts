@@ -403,15 +403,15 @@ ${String(ocrText).slice(0, 15000)}
     );
 
     const promptText = `أنت خبير ذكاء اصطناعي متخصص في تحليل وقراءة أوراق الحضور والغياب باللغة العربية بدقة فائقة.
-قم بتحليل الصورة المرفقة واستخراج البيانات وفق القواعد التالية:
-1. التاريخ (date): بصيغة YYYY-MM-DD (مثال: ${today}). إذا لم يوجد تاريخ واضح، استخدم تاريخ اليوم ${today}.
-2. اسم المادة (subjectName) واسم التدريسي (instructorName) والقسم أو المرحلة (department).
+قم بتحليل الصورة المرفقة واستخراج البيانات وفق القواعد الصارمة التالية:
+1. التاريخ (date): بصيغة YYYY-MM-DD (مثال: ${today}).
+2. اسم المادة (subjectName) واسم التدريسي (instructorName) والقسم أو المرحلة (department): استخرجها بدقة من الترويسة العليا **فقط**، ولا تضع أبداً أسماء المواد أو أسماء التدريسيين داخل قائمة أسماء الطلبة!
 3. قائمة الطلبة (students):
-   - **تجاهل تماماً الترويسة، الهوامش، وعناوين الأعمدة** (مثل "اسم الطالب"، "التوقيع").
-   - استخرج أسماء الطلبة **الثلاثية أو الرباعية الكاملة** كما وردت في الصفوف الفعلية للجدول بدقة تامة دون اختصار أو تأليف.
-   - **تجاهل تماماً أي صف فارغ** لا يحتوي على اسم طالب حقيقي.
-   - لكل طالب، حدد **signed**: اعتبر الطالب **حاضراً وموقعاً (true)** حتى لو كانت كلمة "غياب" أو "غائب" مكتوبة بجوار اسمه (ما لم تكن الخانة فارغة تماماً دون أي توقيع أو علامة). ضع ملاحظة واضحة في **signatureNote**.
-4. ملاحظات عامة (notes): أي تفاصيل أو ملاحظات في هامش أو ذيل الورقة.`;
+   - **افصل تماماً** بين ترويسة الورقة (أسماء المواد والأساتذة) وبين صفوف الطلبة في الجدول.
+   - استخرج أسماء الطلبة **بدون أي أحرف زائدة** أو أرقام مسلسلات بادئة أو رموز مشوهة. يجب أن يكون اسم الطالب نظيفاً تماماً (اسماً ثلاثياً أو رباعياً عربياً صافياً).
+   - **تجاهل تماماً أي صف فارغ** أو صف يحتوي على اسم المادة أو اسم التدريسي.
+   - لكل طالب، حدد **signed** بدقة متناهية: تكون **false** عند الغياب (غياب، غائب، غ، X، -) وتكون **true** عند الحضور أو التوقيع. وضّح ذلك في **signatureNote**.
+4. ملاحظات عامة (notes): أي تفاصيل أو ملاحظات إضافية في ذيل الورقة.`;
 
     contents = {
       parts: [
@@ -537,21 +537,59 @@ ${String(ocrText).slice(0, 15000)}
       ? parsed.date.trim()
       : today;
 
+  const instructorOrSubjectKeywords = /تدريسي|مادة|محاضر|أستاذ|الدكتور|الدستور|برنامج|قسم|كلية|جامعة|الستوديو|التدريبي|المقرر|اسم\s*المادة|اسم\s*التدريسي/i;
+
+  const sanitizeStudentName = (rawName: string, subName: string, instName: string): string => {
+    let name = rawName
+      .replace(/^\d+[\s.\-)|،/\\:]+/, '') // remove leading serial numbers
+      .replace(/[\u0640\u064B-\u065F\u0670]/g, '') // remove diacritics
+      .trim();
+
+    // If name contains instructor name, subject name, or keywords, scrub them
+    if (
+      instructorOrSubjectKeywords.test(name) ||
+      (subName && name.toLowerCase().includes(subName.toLowerCase())) ||
+      (instName && name.toLowerCase().includes(instName.toLowerCase()))
+    ) {
+      return '';
+    }
+
+    // Clean extra punctuation / trailing symbols
+    name = name
+      .replace(/^[~!@#$%^&*()_+=|\\/<>{}\[\]«»؛،,.\-:;"'0-9\s]+/, '')
+      .replace(/[~!@#$%^&*()_+=|\\/<>{}\[\]«»؛،,.\-:;"'0-9\s]+$/, '')
+      .replace(/\s+/g, ' ');
+
+    // Retain only Arabic tokens
+    const tokens = name.split(' ').filter((t) => /[\u0600-\u06FF]/.test(t) && t.length >= 2);
+    if (tokens.length < 2) return ''; // Student name must be at least 2 Arabic words (e.g. first + father/family)
+
+    return tokens.join(' ').slice(0, 160);
+  };
+
   const students = Array.isArray(parsed.students)
     ? parsed.students
         .filter((s: unknown) => s && typeof s === 'object')
-        .map((s: Record<string, unknown>) => ({
-          studentName: String(s.studentName ?? '').trim().slice(0, 160),
-          signed: Boolean(s.signed),
-          signatureNote: String(s.signatureNote ?? '').trim().slice(0, 300),
-          confidence:
-            s.confidence === 'high' || s.confidence === 'medium' || s.confidence === 'low'
-              ? s.confidence
-              : 'medium',
-        }))
+        .map((s: Record<string, unknown>) => {
+          const rawName = String(s.studentName ?? '');
+          const cleanedName = sanitizeStudentName(
+            rawName,
+            String(parsed.subjectName ?? ''),
+            String(parsed.instructorName ?? '')
+          );
+          return {
+            studentName: cleanedName,
+            signed: Boolean(s.signed),
+            signatureNote: String(s.signatureNote ?? '').trim().slice(0, 300),
+            confidence:
+              s.confidence === 'high' || s.confidence === 'medium' || s.confidence === 'low'
+                ? s.confidence
+                : 'medium',
+          };
+        })
         .filter(
           (s: { studentName: string }) =>
-            s.studentName.length >= 2 &&
+            s.studentName.length >= 4 &&
             !/^(?:اسم\s*الطالب|التوقيع|ملاحظات|فارغ|لا\s*يوجد|—|-+)$/i.test(
               s.studentName
             )
